@@ -32,13 +32,26 @@ time:
     id: sntp_time
     timezone: !secret timezone
 
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [tuya_mcu_ota]
+
 uart:
-    tx_pin: GPIO11
-    rx_pin: GPIO10
-    baud_rate: 115200
+  id: mcu_uart
+  tx_pin: GPIO11
+  rx_pin: GPIO10
+  baud_rate: 115200
+
+# Allows updating the primary MCU, see README.md
+tuya_mcu_ota:
+  id: mcu_ota
+  uart_id: mcu_uart
 
 tuya:
   id: tuya_device
+  uart_id: mcu_ota
   time_id: sntp_time
   on_datapoint_update:
     - sensor_datapoint: 132
@@ -155,6 +168,9 @@ text_sensor:
     name: Poweroff reason
     id: turn_off_reason
     icon: mdi:alert-octagon-outline
+  # MCU firmware version
+  - platform: tuya_mcu_ota
+    name: MCU firmware version
 
 number:
   # Countdown
@@ -452,6 +468,15 @@ button:
       then:
         - lambda: |-
             id(tuya_device).force_set_enum_datapoint_value(132, 0);
+  # MCU firmware update
+  - platform: template
+    name: Enable MCU update mode
+    icon: mdi:chip
+    entity_category: config
+    on_press:
+      then:
+        - lambda: |-
+            id(mcu_ota).enable_update_mode();
 
 select:
   # Language
