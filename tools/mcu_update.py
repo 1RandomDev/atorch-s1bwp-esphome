@@ -3,6 +3,8 @@
 
   pair   Register the device with the Tuya cloud again to get new credentials.
          Needed when it was removed from the SmartLife app after the backup.
+         With --product it is registered as another product, to look at its app panel.
+  online Keep a paired device online, so that the app opens its panel.
   fetch  Ask the Tuya cloud for an MCU update, using the device credentials
          from 'pair' or from a flash backup of the original WiFi module firmware.
   info   Show the firmware version the MCU currently reports.
@@ -14,6 +16,8 @@ Reading QR code images also requires: pip3 install zxing-cpp pillow
 
 import argparse
 import base64
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 import hashlib
 import json
 import logging
@@ -164,19 +168,14 @@ def query_update(creds: dict) -> dict | None:
     return answer.get("result") or None
 
 
-def wait_for_update(creds: dict, timeout: float = 600) -> dict | None:
-    """Stay online as the device until the user starts the update in the app.
-
-    The cloud offers regular updates only after they were started in the app, which needs the
-    device to be online. It then sends a command over MQTT. Its content is not needed, every
-    message just triggers another query.
-    """
+@contextmanager
+def online(creds: dict, on_message: Callable[[], None]) -> Iterator[None]:
+    """Keep the device online at the Tuya cloud; on_message is called for every message."""
     import paho.mqtt.client as mqtt
 
     host = re.sub(r"^a", "m", urlsplit(creds["url"]).hostname)
     dev_id = creds["dev_id"]
-    wake = threading.Event()
-    connected = threading.Event()
+    answered = threading.Event()
     refused = []
 
     def on_connect(client, userdata, flags, reason, properties):
@@ -184,20 +183,33 @@ def wait_for_update(creds: dict, timeout: float = 600) -> dict | None:
             refused.append(str(reason))
         else:
             client.subscribe(f"smart/device/in/{dev_id}", qos=1)
-            connected.set()
-        wake.set()
+        answered.set()
 
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id=dev_id)
     client.username_pw_set(dev_id, hashlib.md5(creds["sec_key"].encode()).hexdigest()[8:24])
     client.tls_set()
     client.on_connect = on_connect
-    client.on_message = lambda client, userdata, message: wake.set()
+    client.on_message = lambda client, userdata, message: on_message()
     client.connect(host, 8883, keepalive=60)
     client.loop_start()
     try:
-        wake.wait(15)
-        if refused or not connected.is_set():
+        if not answered.wait(15) or refused:
             raise UpdateError(f"Could not go online at {host}: {refused[0] if refused else 'no answer'}")
+        yield
+    finally:
+        client.disconnect()
+        client.loop_stop()
+
+
+def wait_for_update(creds: dict, timeout: float = 600) -> dict | None:
+    """Stay online as the device until the user starts the update in the app.
+
+    The cloud offers regular updates only after they were started in the app, which needs the
+    device to be online. It then sends a command over MQTT. Its content is not needed, every
+    message just triggers another query.
+    """
+    wake = threading.Event()
+    with online(creds, wake.set):
         print("The device is online now. Open it in the app, go to the device settings (pencil icon),")
         print("then 'Device update', and start the update. Waiting up to 10 minutes...")
         deadline = time.monotonic() + timeout
@@ -207,9 +219,18 @@ def wait_for_update(creds: dict, timeout: float = 600) -> dict | None:
                 return update
             wake.wait(10)
         return None
-    finally:
-        client.disconnect()
-        client.loop_stop()
+
+
+def stay_online(args: argparse.Namespace) -> None:
+    creds = load_credentials(args.source)
+    with online(creds, lambda: print("Received a message from the cloud")):
+        print(f"Product {creds['product']} is online now, open it in the app. Press Ctrl+C to stop.")
+        print("No values are sent, so the app shows none and does not confirm changed settings.")
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            print("\nOffline")
 
 
 def parse_token(text: str) -> tuple[str, str]:
@@ -268,12 +289,14 @@ def wait_for_app_token(timeout: float = 600) -> str:
     raise UpdateError("No token received")
 
 
-def activate(values: dict, url: str, token: str) -> dict:
+def activate(values: dict, url: str, token: str, other_product: bool = False) -> dict:
     """Register the device like the original module firmware does after pairing."""
     device, factory = values["gw_di"], values["gw_bi"]
     modules = [{"otaChannel": MCU_CHANNEL, "softVer": device["mst_ver_0"], "online": True}]
     answer = {}
-    for firmware_key in (True, False):
+    # The firmware key in the backup belongs to the original product, so for another one
+    # identify by product key first
+    for firmware_key in (False, True) if other_product else (True, False):
         options = {"isFK": firmware_key, "otaChannel": 0}
         payload = {
             "token": token,
@@ -298,8 +321,30 @@ def activate(values: dict, url: str, token: str) -> dict:
     raise UpdateError(f"Pairing failed: {answer.get('errorCode')} ({answer.get('errorMsg')}).{hint}")
 
 
+def print_datapoints(schema: str | list | None) -> None:
+    """List the datapoints of the product, as defined by the manufacturer in the cloud."""
+    try:
+        points = json.loads(schema) if isinstance(schema, str) else schema
+        rows = [
+            (p["id"], p.get("mode", ""), p.get("type", ""), json.dumps(p.get("property", {}), ensure_ascii=False))
+            for p in points
+        ]
+    except (ValueError, KeyError, TypeError, AttributeError):
+        print("The cloud sent no readable datapoint list.")
+        return
+    print("Datapoints of this product (id, mode, type, properties):")
+    for number, mode, kind, properties in rows:
+        print(f"  {number:>4} {mode:<3} {kind:<7} {properties}")
+
+
 def pair(args: argparse.Namespace) -> None:
     values = read_storage(args.dump)
+    device = values["gw_di"]
+    other_product = args.product is not None and args.product != device["pk"]
+    if other_product:
+        device["pk"] = args.product
+    if args.mcu_version:
+        device["mst_ver_0"] = args.mcu_version
     active, network = values.get("gw_ai"), values.get("gw_wsm")
     url = args.url or (active.get("h_url") if isinstance(active, dict) else None)
     if not url:
@@ -312,20 +357,26 @@ def pair(args: argparse.Namespace) -> None:
     if not args.url and old_region != region:
         raise UpdateError(f"The app account is in region {region}, but the backup is from region {old_region}")
 
-    result = activate(values, url, token)
+    result = activate(values, url, token, other_product)
     creds = {
         "dev_id": result["devId"],
         "sec_key": result["secKey"],
         "url": url,
-        "product": values["gw_di"]["pk"],
-        "mcu_version": values["gw_di"]["mst_ver_0"],
+        "product": device["pk"],
+        "mcu_version": device["mst_ver_0"],
+        "local_key": result.get("localKey"),
+        "schema": result.get("schema"),
     }
     # Readable by the owner only, the file gives access to the device's cloud identity
     args.output.unlink(missing_ok=True)
     with os.fdopen(os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
         json.dump(creds, file, indent=2)
     print(f"Pairing successful, credentials saved to {args.output}")
-    print("Keep the device in the app until the update is downloaded.")
+    if other_product:
+        print_datapoints(creds["schema"])
+        print("Use 'online' with this file, then open the device in the app.")
+    else:
+        print("Keep the device in the app until the update is downloaded.")
 
 
 def fetch(args: argparse.Namespace) -> None:
@@ -562,6 +613,12 @@ def flash(args: argparse.Namespace) -> None:
         link.close()
 
 
+def product_key(text: str) -> str:
+    if not re.fullmatch(r"[0-9a-z]{16}", text):
+        raise argparse.ArgumentTypeError("expected 16 lower case letters and digits")
+    return text
+
+
 def version_number(text: str) -> str:
     if not re.fullmatch(r"\d{1,3}\.\d{1,3}\.\d{1,3}", text):
         raise argparse.ArgumentTypeError("expected a version like 1.0.0")
@@ -578,9 +635,19 @@ def main() -> int:
     source.add_argument("--qr", type=Path, help="screenshot of the camera pairing QR code")
     source.add_argument("--token", help="pairing token or content of the QR code (default: listen for the app)")
     cmd.add_argument("--url", help="server address, if it is not in the backup")
+    cmd.add_argument(
+        "--product",
+        type=product_key,
+        help="register as this product instead of the one in the backup; replaces its entry in the app",
+    )
+    cmd.add_argument("--mcu-version", type=version_number, metavar="X.Y.Z", help="MCU version to register with")
     cmd.add_argument("-o", "--output", type=Path, default=Path("mcu_credentials.json"))
     cmd.add_argument("--force", action="store_true", help="overwrite existing credentials")
     cmd.set_defaults(func=pair)
+
+    cmd = commands.add_parser("online", help="keep a paired device online to use its panel in the app")
+    cmd.add_argument("source", type=Path, help="file saved by 'pair'")
+    cmd.set_defaults(func=stay_online)
 
     cmd = commands.add_parser("fetch", help="download the MCU update from the Tuya cloud")
     cmd.add_argument("source", type=Path, help="file saved by 'pair', or a flash backup of the paired device")
