@@ -4,7 +4,7 @@ esphome:
   comment: https://github.com/1RandomDev/atorch-s1bwp-esphome
   project:
     name: 1RandomDev.atorch-s1bwp-esphome
-    version: 1.0.1
+    version: 1.1.0
 
 bk72xx:
   board: generic-bk7238-tuya
