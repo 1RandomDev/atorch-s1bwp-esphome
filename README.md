@@ -28,7 +28,7 @@ cd atorch-s1bwp-esphome
 # Copy example config
 cp secrets.yaml.sample secrets.yaml
 
-# Edit secrets.yaml with your WiFi and MQTT credentials
+# Edit secrets.yaml with your MQTT credentials
 
 # Validate configuration and compile
 esphome compile atorch-s1bwp-esphome.yaml
@@ -52,6 +52,11 @@ After the backup process is completed, do **NOT** reset or power cycle the devic
 ```sh
 esphome run atorch-s1bwp-esphome.yaml
 ```
+
+### 5. Connect to your WiFi
+While no network is saved, the device opens the access point `Atorch S1BWP Setup` when it is powered on. Connect to it with a phone, select your network on the page that opens (or visit `http://192.168.4.1`) and enter the password. The access point closes after 5 minutes if no network is set up.
+
+To change the network, reset WiFi in the settings of the device. This erases the saved network and opens the access point again. It never opens on its own while a network is saved, even if that network is unreachable or the password was wrong.
 
 ## Board Images
 ![board top](images/board-top.jpg)

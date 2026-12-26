@@ -68,6 +68,9 @@ sections:
           - entity: button.atorch_s1bwp_factory_reset
             name:
               type: entity
+          - entity: button.atorch_s1bwp_reset_wifi_settings
+            name:
+              type: entity
           - entity: sensor.atorch_s1bwp_cpu_temperature
             name:
               type: entity
