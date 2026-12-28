@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch Atorch S1BWP MCU firmware from the Tuya cloud and flash it through ESPHome.
+"""Download official MCU firmware for the Atorch S1BWP from the Tuya cloud.
 
   pair   Register the device with the Tuya cloud again to get new credentials.
          Needed when it was removed from the SmartLife app after the backup.
@@ -7,8 +7,8 @@
   online Keep a paired device online, so that the app opens its panel.
   fetch  Ask the Tuya cloud for an MCU update, using the device credentials
          from 'pair' or from a flash backup of the original WiFi module firmware.
-  info   Show the firmware version the MCU currently reports.
-  flash  Send an MCU image to the device via the tuya_mcu_ota ESPHome component.
+
+The downloaded file can be written with mcu_ota_update.py or mcu_usb_update.py.
 
 Requires: pip3 install bk7231tools pycryptodome requests paho-mqtt
 Reading QR code images also requires: pip3 install zxing-cpp pillow
@@ -31,30 +31,12 @@ import threading
 import time
 from urllib.parse import urlsplit
 
-DEFAULT_PORT = 6054
 MCU_CHANNEL = 9
 APP_BROADCAST_PORT = 6669
 
-CMD_HEARTBEAT = 0x00
-CMD_PRODUCT_QUERY = 0x01
-CMD_OTA_START = 0x0A
-CMD_OTA_DATA = 0x0B
 
-# Behaviour of the original module firmware
-REPLY_TIMEOUT = 5.0
-ATTEMPTS = 3
-SETTLE_TIME = 3.0
-# Reply byte of OTA_START to chunk size; everything else means 256 bytes
-CHUNK_SIZES = {1: 512, 2: 1024, 3: 2048, 4: 3072, 5: 4096}
-# The MCU has to report its new version within one minute
-VERSION_TIMEOUT = 90.0
-
-
-class UpdateError(Exception):
+class DownloadError(Exception):
     pass
-
-
-# --------------------------------------------------------------------------- cloud
 
 
 def read_storage(dump: Path) -> dict:
@@ -64,10 +46,10 @@ def read_storage(dump: Path) -> dict:
     logging.getLogger().setLevel(logging.ERROR)  # hide warnings about empty keys
     found = KVStorage.find_storage(dump.read_bytes())
     if found is None:
-        raise UpdateError(f"No Tuya storage found in {dump}")
+        raise DownloadError(f"No Tuya storage found in {dump}")
     values = KVStorage.decrypt_and_unpack(found[1]).read_all_values_parsed()
     if not isinstance(values.get("gw_di"), dict) or not isinstance(values.get("gw_bi"), dict):
-        raise UpdateError(f"No device identity found in {dump}")
+        raise DownloadError(f"No device identity found in {dump}")
     return values
 
 
@@ -78,7 +60,7 @@ def load_credentials(source: Path) -> dict:
     values = read_storage(source)
     device, active = values["gw_di"], values.get("gw_ai")
     if not isinstance(active, dict) or not active.get("key"):
-        raise UpdateError(
+        raise DownloadError(
             "This backup holds no cloud credentials, it was taken while the device was not "
             "paired with the SmartLife app. Use 'pair' to get new ones."
         )
@@ -146,7 +128,7 @@ def report_mcu_version(creds: dict, version: str) -> None:
         {"versions": json.dumps(modules, separators=(",", ":"))},
     )
     if not answer.get("success"):
-        raise UpdateError(f"Version report failed: {answer.get('errorCode')} ({answer.get('errorMsg')})")
+        raise DownloadError(f"Version report failed: {answer.get('errorCode')} ({answer.get('errorMsg')})")
 
 
 def query_update(creds: dict) -> dict | None:
@@ -160,7 +142,7 @@ def query_update(creds: dict) -> dict | None:
         {"type": MCU_CHANNEL},
     )
     if not answer.get("success"):
-        raise UpdateError(
+        raise DownloadError(
             f"Tuya cloud refused the request: {answer.get('errorCode')} ({answer.get('errorMsg')}). "
             "The credentials become invalid when the device is removed from the app or paired "
             "again. Use 'pair' to get new ones."
@@ -194,7 +176,7 @@ def online(creds: dict, on_message: Callable[[], None]) -> Iterator[None]:
     client.loop_start()
     try:
         if not answered.wait(15) or refused:
-            raise UpdateError(f"Could not go online at {host}: {refused[0] if refused else 'no answer'}")
+            raise DownloadError(f"Could not go online at {host}: {refused[0] if refused else 'no answer'}")
         yield
     finally:
         client.disconnect()
@@ -240,10 +222,10 @@ def parse_token(text: str) -> tuple[str, str]:
         try:
             text = str(json.loads(text)["t"])
         except (ValueError, KeyError) as err:
-            raise UpdateError("The QR code content holds no pairing token") from err
+            raise DownloadError("The QR code content holds no pairing token") from err
     # Region (2), token (8), registration key (4)
     if not re.fullmatch(r"[A-Z]{2}[0-9A-Za-z_-]{12}", text):
-        raise UpdateError("This is not a pairing token, expected 14 characters like EUxxxxxxxxxxxx")
+        raise DownloadError("This is not a pairing token, expected 14 characters like EUxxxxxxxxxxxx")
     return text[:2], text[2:10]
 
 
@@ -254,7 +236,7 @@ def read_qr_code(path: Path) -> str:
     for code in zxingcpp.read_barcodes(Image.open(path)):
         if code.text.startswith("{"):
             return code.text
-    raise UpdateError(f"No pairing QR code found in {path}")
+    raise DownloadError(f"No pairing QR code found in {path}")
 
 
 def parse_app_broadcast(data: bytes) -> str | None:
@@ -286,7 +268,7 @@ def wait_for_app_token(timeout: float = 600) -> str:
             if not warned:
                 print("Received a packet without a readable token. If nothing else happens, use --qr instead.")
                 warned = True
-    raise UpdateError("No token received")
+    raise DownloadError("No token received")
 
 
 def activate(values: dict, url: str, token: str, other_product: bool = False) -> dict:
@@ -318,7 +300,7 @@ def activate(values: dict, url: str, token: str, other_product: bool = False) ->
         if answer.get("errorCode") not in ("FIRMWARE_NOT_MATCH", "APP_PRODUCT_UNSUPPORT", "NOT_EXISTS"):
             break
     hint = " The token has expired, get a new one." if answer.get("errorCode") == "EXPIRE" else ""
-    raise UpdateError(f"Pairing failed: {answer.get('errorCode')} ({answer.get('errorMsg')}).{hint}")
+    raise DownloadError(f"Pairing failed: {answer.get('errorCode')} ({answer.get('errorMsg')}).{hint}")
 
 
 def print_datapoints(schema: str | list | None) -> None:
@@ -348,14 +330,14 @@ def pair(args: argparse.Namespace) -> None:
     active, network = values.get("gw_ai"), values.get("gw_wsm")
     url = args.url or (active.get("h_url") if isinstance(active, dict) else None)
     if not url:
-        raise UpdateError("This backup holds no server address. Use a backup of the paired device, or --url.")
+        raise DownloadError("This backup holds no server address. Use a backup of the paired device, or --url.")
     if args.output.exists() and not args.force:
-        raise UpdateError(f"{args.output} exists already, use --force to pair again")
+        raise DownloadError(f"{args.output} exists already, use --force to pair again")
 
     region, token = parse_token(args.token or (read_qr_code(args.qr) if args.qr else wait_for_app_token()))
     old_region = network.get("region") if isinstance(network, dict) else None
     if not args.url and old_region != region:
-        raise UpdateError(f"The app account is in region {region}, but the backup is from region {old_region}")
+        raise DownloadError(f"The app account is in region {region}, but the backup is from region {old_region}")
 
     result = activate(values, url, token, other_product)
     creds = {
@@ -400,9 +382,9 @@ def fetch(args: argparse.Namespace) -> None:
     print(f"MCU update available: version {version}, {update.get('size')} bytes")
     print(f"URL: {url}")
     if url is None:
-        raise UpdateError(f"No download URL in the answer, fields: {', '.join(sorted(update))}")
+        raise DownloadError(f"No download URL in the answer, fields: {', '.join(sorted(update))}")
     if not re.fullmatch(r"[0-9A-Za-z._-]+", version):
-        raise UpdateError(f"Unexpected version string {version!r}")
+        raise DownloadError(f"Unexpected version string {version!r}")
     if args.check_only:
         return
 
@@ -411,206 +393,17 @@ def fetch(args: argparse.Namespace) -> None:
     response = requests.get(url, timeout=60)
     response.raise_for_status()
     image = response.content
-    info = {
-        "version": version,
-        "product": creds["product"],
-        "size": int(update.get("size") or len(image)),
-        "md5": (update.get("md5") or hashlib.md5(image).hexdigest()).lower(),
-    }
-    check_image(image, info)
-    if not update.get("md5"):
+    if update.get("size") and len(image) != int(update["size"]):
+        raise DownloadError(f"The file has {len(image)} bytes, expected {update['size']}")
+    if update.get("md5"):
+        if hashlib.md5(image).hexdigest() != update["md5"].lower():
+            raise DownloadError("The MD5 of the file does not match")
+    else:
         print("Warning: the cloud sent no MD5, only the size could be checked.")
     args.output.mkdir(parents=True, exist_ok=True)
     path = args.output / f"mcu_{creds['product']}_{version}.bin"
     path.write_bytes(image)
-    path.with_suffix(".json").write_text(json.dumps(info, indent=2) + "\n")
     print(f"Saved {path}")
-
-
-def check_image(image: bytes, info: dict) -> None:
-    if len(image) != info["size"]:
-        raise UpdateError(f"Image has {len(image)} bytes, expected {info['size']}")
-    if hashlib.md5(image).hexdigest() != info["md5"]:
-        raise UpdateError("MD5 of the image does not match")
-
-
-# -------------------------------------------------------------------------- device
-
-
-def build_frame(command: int, payload: bytes = b"") -> bytes:
-    frame = b"\x55\xaa\x00" + bytes([command]) + struct.pack(">H", len(payload)) + payload
-    return frame + bytes([sum(frame) & 0xFF])
-
-
-class McuLink:
-    """Tuya serial protocol, tunnelled over TCP."""
-
-    def __init__(self, host: str, port: int) -> None:
-        try:
-            self.sock = socket.create_connection((host, port), timeout=10)
-        except OSError as err:
-            raise UpdateError(
-                f"Cannot connect to {host}:{port} ({err}). Press 'Enable MCU update mode' first."
-            ) from err
-        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        self.buffer = bytearray()
-
-    def close(self) -> None:
-        self.sock.close()
-
-    def send(self, command: int, payload: bytes = b"") -> None:
-        try:
-            self.sock.settimeout(10)
-            self.sock.sendall(build_frame(command, payload))
-        except OSError as err:
-            raise UpdateError(f"Connection to the device lost: {err}") from err
-
-    def _next_frame(self) -> tuple[int, int, bytes] | None:
-        while True:
-            start = self.buffer.find(b"\x55\xaa")
-            if start < 0:
-                del self.buffer[:-1]
-                return None
-            del self.buffer[:start]
-            if len(self.buffer) < 6:
-                return None
-            end = 6 + struct.unpack_from(">H", self.buffer, 4)[0] + 1
-            if end > 1024:  # no MCU frame is that long, resynchronise
-                del self.buffer[:1]
-                continue
-            if len(self.buffer) < end:
-                return None
-            frame = bytes(self.buffer[:end])
-            if sum(frame[:-1]) & 0xFF != frame[-1]:
-                del self.buffer[:1]
-                continue
-            del self.buffer[:end]
-            return frame[2], frame[3], frame[6:-1]
-
-    def receive(self, command: int, timeout: float) -> tuple[int, bytes] | None:
-        """Wait for a frame; returns (protocol version, payload), None on timeout."""
-        deadline = time.monotonic() + timeout
-        while True:
-            while (frame := self._next_frame()) is not None:
-                if frame[1] == command:
-                    return frame[0], frame[2]
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return None
-            self.sock.settimeout(remaining)
-            try:
-                data = self.sock.recv(1024)
-            except TimeoutError:
-                return None
-            except OSError as err:
-                raise UpdateError(f"Connection to the device lost: {err}") from err
-            if not data:
-                raise UpdateError("The device closed the connection")
-            self.buffer += data
-
-    def request(self, command: int, payload: bytes = b"") -> tuple[int, bytes]:
-        for _ in range(ATTEMPTS):
-            self.send(command, payload)
-            if (reply := self.receive(command, REPLY_TIMEOUT)) is not None:
-                return reply
-        raise UpdateError(f"The MCU did not answer command 0x{command:02X}")
-
-    def product(self) -> dict:
-        version, payload = self.request(CMD_PRODUCT_QUERY)
-        return parse_product(payload) | {"protocol": version}
-
-
-def parse_product(payload: bytes) -> dict:
-    try:
-        info = json.loads(payload)
-        return {"p": str(info["p"]), "v": str(info["v"])}
-    except (ValueError, KeyError, TypeError) as err:
-        raise UpdateError(f"Unexpected product information: {payload!r}") from err
-
-
-def transfer(link: McuLink, image: bytes) -> None:
-    version, payload = link.request(CMD_OTA_START, struct.pack(">I", len(image)))
-    chunk_size = CHUNK_SIZES.get(payload[0], 256) if payload else 256
-    # MCUs with protocol version 0 use 2 byte offsets
-    offset_format = ">H" if version == 0 else ">I"
-    print(f"MCU accepted the update, protocol version {version}, {chunk_size} byte chunks")
-
-    for offset in range(0, len(image), chunk_size):
-        chunk = image[offset : offset + chunk_size]
-        link.request(CMD_OTA_DATA, struct.pack(offset_format, offset) + chunk)
-        done = offset + len(chunk)
-        print(f"\r{done}/{len(image)} bytes ({100 * done // len(image)} %)", end="", flush=True)
-    print()
-    # An empty chunk at the end of the file finishes the transfer; the MCU need not answer
-    link.send(CMD_OTA_DATA, struct.pack(offset_format, len(image)))
-
-
-def wait_for_version(link: McuLink, old: str, expected: str | None) -> str:
-    """Poll the MCU until it reports a new version."""
-    deadline = time.monotonic() + VERSION_TIMEOUT
-    version = None
-    while time.monotonic() < deadline:
-        link.send(CMD_HEARTBEAT)
-        link.send(CMD_PRODUCT_QUERY)
-        reply = link.receive(CMD_PRODUCT_QUERY, 3.0)
-        if reply is None:
-            continue
-        try:
-            version = parse_product(reply[1])["v"]
-        except UpdateError:
-            continue
-        if version == expected or (expected is None and version != old):
-            return version
-        time.sleep(2)
-    if version is None:
-        raise UpdateError("The MCU does not answer after the update")
-    raise UpdateError(f"The MCU still reports version {version}" + (f", expected {expected}" if expected else ""))
-
-
-def show_info(args: argparse.Namespace) -> None:
-    link = McuLink(args.host, args.port)
-    try:
-        info = link.product()
-        print(f"Product {info['p']}, MCU version {info['v']}")
-    finally:
-        link.close()
-
-
-def flash(args: argparse.Namespace) -> None:
-    image = args.image.read_bytes()
-    if not image:
-        raise UpdateError("The image is empty")
-    meta_path = args.image.with_suffix(".json")
-    meta = json.loads(meta_path.read_text()) if meta_path.is_file() else None
-    if meta is not None:
-        check_image(image, meta)
-        print(f"Image: version {meta['version']}, {len(image)} bytes, MD5 ok")
-    elif not args.force:
-        raise UpdateError(f"{meta_path} is missing, the image cannot be checked. Use --force to flash it anyway.")
-
-    link = McuLink(args.host, args.port)
-    try:
-        info = link.product()
-        print(f"Device: product {info['p']}, MCU version {info['v']}")
-        if info["protocol"] == 0 and len(image) > 0xFFFF:
-            raise UpdateError("The image is too large for the protocol version of this MCU")
-        if meta is not None and not args.force:
-            if info["p"] != meta["product"]:
-                raise UpdateError(f"The image is for product {meta['product']}")
-            if info["v"] == meta["version"]:
-                print("This version is already installed.")
-                return
-        if not args.yes:
-            print("The relay may switch while the MCU restarts. Do not cut the power during the update.")
-            if input("Type 'yes' to flash the MCU: ").strip().lower() != "yes":
-                raise UpdateError("Cancelled")
-        transfer(link, image)
-        print("Transfer complete, waiting for the MCU to restart...")
-        time.sleep(SETTLE_TIME)
-        version = wait_for_version(link, info["v"], meta["version"] if meta else None)
-        print(f"Update successful, the MCU now runs version {version}")
-    finally:
-        link.close()
 
 
 def product_key(text: str) -> str:
@@ -664,22 +457,10 @@ def main() -> int:
     cmd.add_argument("-n", "--check-only", action="store_true", help="only show the update, do not download")
     cmd.set_defaults(func=fetch)
 
-    for name, func, text in (
-        ("info", show_info, "show the MCU version"),
-        ("flash", flash, "flash an MCU image"),
-    ):
-        cmd = commands.add_parser(name, help=text)
-        cmd.add_argument("host", help="host name or IP address of the ESPHome device")
-        cmd.add_argument("-p", "--port", type=int, default=DEFAULT_PORT)
-        cmd.set_defaults(func=func)
-    cmd.add_argument("image", type=Path, help="image saved by 'fetch'")
-    cmd.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
-    cmd.add_argument("--force", action="store_true", help="skip the metadata, product and version checks")
-
     args = parser.parse_args()
     try:
         args.func(args)
-    except (UpdateError, OSError) as err:
+    except (DownloadError, OSError) as err:
         print(f"\nError: {err}", file=sys.stderr)
         return 1
     return 0

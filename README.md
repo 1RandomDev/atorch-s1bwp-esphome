@@ -42,7 +42,7 @@ Connect a USB to serial adapter to RX1/TX1 (the existing connections to the devi
 See [Board Images](#board-images) for reference.
 
 ### 3. Backup the original firmware
-This backup is needed if you ever want to install firmware updates for the primary MCU, see [Updating the primary MCU](#updating-the-primary-mcu).
+This backup is needed if you ever want to download official firmware updates for the primary MCU, see [Updating the primary MCU](#updating-the-primary-mcu).
 Pair the device with the SmartLife app **before** taking the backup, so that the backup contains the address of the Tuya server for your region. Keep the backup private, it contains the cloud identity of the device.
 
 The flash contents of the BK7238 can be read using [ltchiptool](https://github.com/libretiny-eu/ltchiptool) or [BK7231GUIFlashTool](https://github.com/openshwprojects/BK7231GUIFlashTool). 
@@ -56,24 +56,67 @@ esphome run atorch-s1bwp-esphome.yaml
 
 ## Updating the primary MCU
 > [!WARNING]
-> This is experimental and has only been tested with a simulated MCU so far. A failed update may leave the device unusable.
+> This is experimental. After a failed update, the MCU may only be recoverable over USB. Have a dump of its flash and an ESP32-C3 for the recovery ready, see [tools/README.md](tools/README.md).
 > Unplug the load first, the relay may switch while the MCU restarts.
 
-The firmware of the primary MCU is separate from the ESPHome firmware on the WiFi module. [tools/mcu_update.py](tools/mcu_update.py) downloads it from the Tuya cloud and sends it to the MCU through the `tuya_mcu_ota` component of this project.
+The firmware of the primary MCU is separate from the ESPHome firmware on the WiFi module. It can be updated over WiFi through the `tuya_mcu_ota` component of this project, or over USB. Writing a modified firmware over WiFi has been tested on an S1BWP with firmware 1.0.7. The Tuya cloud has not offered an official update for it so far.
 
+### Tools
+| Script | Connection | Purpose |
+| ------ | ---------- | ------- |
+| [tools/mcu_ota_update.py](tools/mcu_ota_update.py) | WiFi | Write a firmware through ESPHome |
+| [tools/mcu_usb_update.py](tools/mcu_usb_update.py) | USB | Write a firmware with the boot loader of the device |
+| [tools/jieli_flash.py](tools/jieli_flash.py) | USB and ESP32-C3 | Back up the flash, recover a device that does not start any more |
+| [tools/mcu_tuya_download.py](tools/mcu_tuya_download.py) | - | Download official updates from the Tuya cloud |
+| [tools/jieli_image.py](tools/jieli_image.py) | - | Check, unpack and rebuild firmware files |
+
+[tools/README.md](tools/README.md) describes the USB tools, the wiring of the ESP32-C3 and the flash layout.
+
+> [!CAUTION]
+> Disconnect the device from the mains before you connect its USB port to a computer.
+
+### Installing a modified firmware
+The firmware in the flash is encrypted. `jieli_image.py` decrypts it and builds a new file with correct checksums:
+```sh
+# Back up the flash of the MCU, needs an ESP32-C3
+python3 tools/jieli_flash.py --read mcu_backup.bin
+
+# Decrypt the firmware
+python3 tools/jieli_image.py unpack mcu_backup.bin firmware.plain
+
+# ... change firmware.plain, its size has to stay the same ...
+
+# Update the checksums and encrypt it again
+python3 tools/jieli_image.py pack firmware.plain firmware.bin
+
+# Press "Enable MCU update mode" in Home Assistant, then flash within 5 minutes
+python3 tools/mcu_ota_update.py atorch-s1bwp.local firmware.bin
+# or write it over USB
+python3 tools/mcu_usb_update.py firmware.bin
+```
+Offset `0x4000` in the unpacked file is CPU address `0x1E00000`. The first `0x4000` bytes are the boot loader, they are not written. The version must not be changed to `1.0.0`, the boot loader uses it.
+
+Both update scripts also accept a complete dump, for example to go back to the original firmware. They check the file before anything is erased and keep the settings of the device.
+
+**If the update over WiFi is interrupted,** do not cut the power. Press "Enable MCU update mode" again and repeat the command.
+
+### Update mode
+The update mode accepts a single, unauthenticated connection on TCP port 6054 and ends when that connection closes. It has to be enabled again for every attempt.
+
+### Installing an official update
 ```sh
 pip3 install bk7231tools pycryptodome requests paho-mqtt
 
-# Check for an update and download it, using the credentials from the flash backup
-python3 tools/mcu_update.py fetch BACKUP.bin
+# Check for an update and download it, using the credentials from the flash backup of the WiFi module
+python3 tools/mcu_tuya_download.py fetch BACKUP.bin
 # or, if the device was removed from the app, using new credentials (see below)
-python3 tools/mcu_update.py fetch mcu_credentials.json
+python3 tools/mcu_tuya_download.py fetch mcu_credentials.json
 
 # Press "Enable MCU update mode" in Home Assistant, then flash within 5 minutes
-python3 tools/mcu_update.py flash atorch-s1bwp.local mcu_PRODUCT_VERSION.bin
+python3 tools/mcu_ota_update.py atorch-s1bwp.local mcu_PRODUCT_VERSION.bin
 ```
 
-### Getting new cloud credentials
+#### Getting new cloud credentials
 The credentials in the backup become invalid when the device is removed from the SmartLife app. The `pair` command registers the device again, without the original firmware. It needs a pairing token from the app, which is valid for 10 minutes:
 
 1. In the SmartLife app, add a device manually and select a WiFi camera that is paired with a QR code.
@@ -81,20 +124,17 @@ The credentials in the backup become invalid when the device is removed from the
 3. Take a screenshot, copy it to the computer and run:
    ```sh
    pip3 install zxing-cpp pillow
-   python3 tools/mcu_update.py pair BACKUP.bin --qr SCREENSHOT.png
+   python3 tools/mcu_tuya_download.py pair BACKUP.bin --qr SCREENSHOT.png
    ```
 
 The text of the QR code can also be passed with `--token`. The device then shows up in the app, but is offline unless `fetch --wait` is running. It can be removed again after the update has been downloaded.
 
-### If no update is offered
+#### If no update is offered
 The Tuya cloud hands out regular updates only after they were started in the app, and the device has to be online for that. With `--wait` the script goes online as the device. Then start the update in the app under *Device update* in the device settings:
 ```sh
-python3 tools/mcu_update.py fetch mcu_credentials.json --wait
+python3 tools/mcu_tuya_download.py fetch mcu_credentials.json --wait
 ```
 The app may report a failed update afterwards, because the script only downloads the file. If the app says that the firmware is up to date, add `--report-version 1.0.0` to report an older MCU version.
-
-### Update mode
-The update mode accepts a single, unauthenticated connection on TCP port 6054 and ends when that connection closes. It has to be enabled again for every attempt.
 
 ## Board Images
 ![board top](images/board-top.jpg)

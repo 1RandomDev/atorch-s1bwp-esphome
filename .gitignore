@@ -4,4 +4,6 @@
 /.esphome/
 /secrets.yaml
 /mcu_*.json
+/tools/jl-uboot-tool/
+bd19_key*.bin
 __pycache__/
