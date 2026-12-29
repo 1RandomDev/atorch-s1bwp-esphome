@@ -386,7 +386,7 @@ number:
     unit_of_measurement: V
     mode: box
     step: 0.1
-    min_value: 0.1
+    min_value: 0  # 0 V turns the protection off, needs the low-voltage-zero patch of the MCU firmware
     max_value: 275
     multiply: 10
 

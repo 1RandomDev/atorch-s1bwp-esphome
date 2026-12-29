@@ -94,6 +94,8 @@ python3 tools/mcu_ota_update.py atorch-s1bwp.local firmware.bin
 # or write it over USB
 python3 tools/mcu_usb_update.py firmware.bin
 ```
+[firmware-mod](firmware-mod/README.md) contains documented patches for the firmware and a script that does the unpacking, patching and packing in one step.
+
 Offset `0x4000` in the unpacked file is CPU address `0x1E00000`. The first `0x4000` bytes are the boot loader, they are not written. The version must not be changed to `1.0.0`, the boot loader uses it.
 
 Both update scripts also accept a complete dump, for example to go back to the original firmware. They check the file before anything is erased and keep the settings of the device.

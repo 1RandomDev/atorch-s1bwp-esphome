@@ -1,0 +1,142 @@
+# Low voltage protection: allow a threshold of 0 V, which turns the protection off
+#
+# Firmware: S1BWP 1.0.7
+#
+# The original firmware limits the threshold to 0.1 V in the menu. It also trips
+# when the voltage is equal to the threshold, so a threshold of 0 V (possible
+# with data point 141) would still trip without mains. This patch
+#   1. trips only if the voltage is below the threshold,
+#   2. lets a pending fault end if the voltage is equal to the threshold,
+#   3. allows 0.0 V in both menus.
+# The voltage is never negative, so nothing trips with 0 V. All other thresholds
+# work as before.
+#
+# Variables (float): 0x918 = threshold (0x8A0 + 0x78), 0x948 = voltage (0x8A0 + 0xA8)
+# Functions: 0x01E2B84E a + b, 0x01E2BA54 and 0x01E2BA58 compare a with b (-1, 0, 1)
+
+
+# ---- 1. Trip condition: voltage <= threshold  ->  voltage < threshold ----
+
+@ 01E0D6D6 any limit exceeded? starts the trigger delay
+- 00e04cc0      jgt r0,#0x0,0x01e0d772
++ 00e04ca0      jge r0,#0x0,0x01e0d772
+
+@ 01E0D73E after the delay: enter the fault state "Low Voltage Protect"
+- 00e02dc2      jgt r0,#0x0,0x01e0db9c
++ 00e02da2      jge r0,#0x0,0x01e0db9c
+
+@ 01E25B56 timer: counts the trigger delay
+- 00e011c0      jgt r0,#0x0,0x01e25b7c
++ 00e011a0      jge r0,#0x0,0x01e25b7c
+
+
+# ---- 2. Fault recovery: voltage > threshold  ->  voltage >= threshold ----
+
+@ 01E25916 timer: recovery countdown, r10 = 1 in the low voltage fault state
+- 00f67880      lw r0,[r8 + 0x78]           threshold
+- 4108          mov r1,r4                   voltage
++ 01f67880      lw r1,[r8 + 0x78]           threshold
++ 4008          mov r0,r4                   voltage
+  80f39a30      call 0x01e2ba54
+  71fcafff      add r1,r7,#-0x51
+  4104          uxtb r1,r1
+  21e0ef3f      jcc r1,#0x2,0x01e25908
+  c0d7          lsr r0,r0,0x1f              1 if the first value is lower
+- e2fda000      and r0,r0,r10               count if threshold < voltage
++ e3fd000a      andnot r0,r10,r0            count if not voltage < threshold
+
+@ 01E20DB8 fault screen: color of the countdown while it is running
+- 00e002a0      jge r0,#0x0,0x01e20dc0
++ 00e002c0      jgt r0,#0x0,0x01e20dc0
+
+
+# ---- 3a. Settings menu, "25.Low_Voltage Protect": lower limit 0.1 V  ->  0 V ----
+# Every digit has its own code. The values are compared with step + 0.05 V so
+# that rounding errors cannot leave a tiny threshold above 0 V.
+
+@ 01E1B3FE -100 V
+- c1ff3333c842  mov r1,#0x42c83333          100.1
++ c1ff9a19c842  mov r1,#0x42c8199a          100.05
+@ 01E1B41C
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1B4D4 -10 V
+- c1ff9a992141  mov r1,#0x4121999a          10.1
++ c1ffcdcc2041  mov r1,#0x4120cccd          10.05
+@ 01E1B4F2
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1B522 -1 V
+- c1ffcdcc8c3f  mov r1,#0x3f8ccccd          1.1
++ c1ff6666863f  mov r1,#0x3f866666          1.05
+@ 01E1B540
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1B570 -0.1 V, r5 = threshold, result in r0
+- c4ffcdcccc3d  mov r4,#0x3dcccccd          0.1
+- 5008          mov r0,r5
+- 4108          mov r1,r4
+- 80f36d82      call 0x01e2ba58             threshold > 0.1?
+- 0608          mov r6,r0
+- 41fb804c      add r1,r4,#0x80000000       -0.1
+- 5008          mov r0,r5
+- 80f36281      call 0x01e2b84e             threshold - 0.1
+- 06e001c0      jgt r6,#0x0,0x01e1b590
+- 4008          mov r0,r4                   else 0.1
++ c1ffcdccccbd  mov r1,#0xbdcccccd          -0.1
++ 5008          mov r0,r5
++ 80f36981      call 0x01e2b84e             threshold - 0.1
++ 0408          mov r4,r0
++ c1ffcdcc4c3d  mov r1,#0x3d4ccccd          0.05
++ 80f36882      call 0x01e2ba58             result > 0.05?
++ 00e001c0      jgt r0,#0x0,0x01e1b58e
++ 0470          mov r4,#0x0                 else 0
++ 4008          mov r0,r4
+
+
+# ---- 3b. Second menu, all protection limits on one page: the same changes ----
+
+@ 01E1D34C -100 V
+- c1ff3333c842  mov r1,#0x42c83333          100.1
++ c1ff9a19c842  mov r1,#0x42c8199a          100.05
+@ 01E1D36A
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1D38C -10 V
+- c1ff9a992141  mov r1,#0x4121999a          10.1
++ c1ffcdcc2041  mov r1,#0x4120cccd          10.05
+@ 01E1D3AA
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1D3CC -1 V
+- c1ffcdcc8c3f  mov r1,#0x3f8ccccd          1.1
++ c1ff6666863f  mov r1,#0x3f866666          1.05
+@ 01E1D3EA
+- c0ffcdcccc3d  mov r0,#0x3dcccccd          0.1
++ c0ff00000000  mov r0,#0x0
+
+@ 01E1D40E -0.1 V, r5 = threshold, result in r0
+- c4ffcdcccc3d  mov r4,#0x3dcccccd          0.1
+- 5008          mov r0,r5
+- 4108          mov r1,r4
+- 80f31e73      call 0x01e2ba58             threshold > 0.1?
+- 0608          mov r6,r0
+- 41fb804c      add r1,r4,#0x80000000       -0.1
+- 5008          mov r0,r5
+- 80f31372      call 0x01e2b84e             threshold - 0.1
+- 06e001c0      jgt r6,#0x0,0x01e1d42e
+- 4008          mov r0,r4                   else 0.1
++ c1ffcdccccbd  mov r1,#0xbdcccccd          -0.1
++ 5008          mov r0,r5
++ 80f31a72      call 0x01e2b84e             threshold - 0.1
++ 0408          mov r4,r0
++ c1ffcdcc4c3d  mov r1,#0x3d4ccccd          0.05
++ 80f31973      call 0x01e2ba58             result > 0.05?
++ 00e001c0      jgt r0,#0x0,0x01e1d42c
++ 0470          mov r4,#0x0                 else 0
++ 4008          mov r0,r4
